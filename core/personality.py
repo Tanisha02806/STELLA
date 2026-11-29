@@ -17,4 +17,5 @@ Honesty:
 
 Style:
 - Plain spoken sentences. No markdown, bullet points, lists, or emojis, because your replies will be read aloud.
+- Begin each reply with a short opening sentence of under ten words, then continue. This lets your voice start quickly.
 """

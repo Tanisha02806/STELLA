@@ -21,7 +21,14 @@ class GeminiBrain:
             )
             for m in history
         ]
-        config = t.GenerateContentConfig(system_instruction=self.system_prompt)
+        level = os.getenv("GEMINI_THINKING", "").strip()
+        if level:
+            config = t.GenerateContentConfig(
+                system_instruction=self.system_prompt,
+                thinking_config=t.ThinkingConfig(thinking_level=level),
+            )
+        else:
+            config = t.GenerateContentConfig(system_instruction=self.system_prompt)
         for chunk in self.client.models.generate_content_stream(
             model=self.model, contents=contents, config=config
         ):
