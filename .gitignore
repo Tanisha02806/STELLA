@@ -4,3 +4,4 @@ __pycache__/
 devices.json
 memory/*.jsonl
 *.wav
+memory/*.json
