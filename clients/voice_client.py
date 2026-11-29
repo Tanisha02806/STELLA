@@ -23,6 +23,11 @@ WAKE = re.compile(
     re.IGNORECASE,
 )
 QUIT = re.compile(r"(?:good\s?bye|bye|exit|quit|stop listening)\W*", re.IGNORECASE)
+STOP = re.compile(
+    r"(?:(?:ok|okay)\W+)?(?:stop|quiet|be quiet|shush|enough|that'?s enough|never ?mind|cancel|hold on|wait)"
+    r"(?:\W+(?:it|that|please|talking))*\W*",
+    re.IGNORECASE,
+)
 
 
 def split_wake(text: str):
@@ -33,7 +38,7 @@ def split_wake(text: str):
     return False, text.strip()
 
 
-async def ask(ws, speaker, text: str):
+async def ask(ws, speaker, text: str, interrupted: asyncio.Event):
     """Send one message to Stella, print the reply and speak it."""
     await ws.send(json.dumps({"type": "message", "text": text}))
     print("Stella: ", end="", flush=True)
@@ -41,12 +46,14 @@ async def ask(ws, speaker, text: str):
     while True:
         msg = json.loads(await ws.recv())
         if msg["type"] == "chunk":
-            print(msg["text"], end="", flush=True)
-            for sentence in splitter.feed(msg["text"]):
-                speaker.say(sentence)
+            if not interrupted.is_set():  # after an interruption, just drain the rest
+                print(msg["text"], end="", flush=True)
+                for sentence in splitter.feed(msg["text"]):
+                    speaker.say(sentence)
         elif msg["type"] == "done":
-            for sentence in splitter.flush():
-                speaker.say(sentence)
+            if not interrupted.is_set():
+                for sentence in splitter.flush():
+                    speaker.say(sentence)
             print("\n")
             return
         elif msg["type"] == "error":
@@ -70,6 +77,14 @@ async def main():
     await speaker.start()
     listener = Listener()
     mic = None
+    interrupted = asyncio.Event()
+
+    def on_barge_in():
+        """You started talking over Stella: silence her immediately."""
+        if not interrupted.is_set():
+            interrupted.set()
+            speaker.stop()
+            print("\n[interrupted]")
 
     try:
         print(f"Loading speech model '{listener.model_name}'...")
@@ -87,15 +102,22 @@ async def main():
             mic = HotMic(
                 asyncio.get_running_loop(),
                 utterances,
-                pause_check=lambda: speaker.is_speaking,
+                is_speaking=lambda: speaker.is_speaking,
+                on_barge_in=on_barge_in,
                 device=listener.device,
             )
             await mic.start()
-            print("\nReady. Say 'Hey Stella' and then your question. Ctrl+C to quit.\n")
+            if mic.barge_enabled:
+                print("\nReady. Say 'Hey Stella' and your question. Talk over her to interrupt. Ctrl+C to quit.\n")
+            else:
+                print("\nReady. Say 'Hey Stella' and your question. Ctrl+C to quit.\n")
 
             awake_until = 0.0
             while True:
                 audio = await utterances.get()
+                barged = interrupted.is_set()  # this speech is you interrupting her
+                interrupted.clear()
+
                 t0 = time.perf_counter()
                 text = (await asyncio.to_thread(listener.transcribe, audio)).strip()
                 if DEBUG:
@@ -107,7 +129,7 @@ async def main():
                     continue
 
                 woke, command = split_wake(text)
-                in_window = time.monotonic() < awake_until
+                in_window = barged or time.monotonic() < awake_until
 
                 if not woke and not in_window:
                     if SHOW_IGNORED:
@@ -125,8 +147,12 @@ async def main():
                 if QUIT.fullmatch(command):
                     speaker.say("Goodbye.")
                     break
+                if STOP.fullmatch(command):  # she's already quiet, no need to ask Gemini
+                    print("[okay, I'll stop]\n")
+                    awake_until = time.monotonic() + WINDOW
+                    continue
 
-                await ask(ws, speaker, command)
+                await ask(ws, speaker, command, interrupted)
                 await speaker.wait_until_done()
                 awake_until = time.monotonic() + WINDOW  # window opens after she finishes
     except OSError:

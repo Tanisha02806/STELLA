@@ -78,18 +78,19 @@ class Speaker:
         self.rate = os.getenv("STELLA_VOICE_RATE", "+0%")
         self.debug = os.getenv("STELLA_DEBUG") == "1"
         self.tmp = Path(tempfile.mkdtemp(prefix="stella_"))
+        self._gen = 0                     # bumped by stop(); marks old workers as stale
         self._play_q = asyncio.Queue()    # synthesis tasks, in speaking order
         self._sem = asyncio.Semaphore(3)  # at most 3 clips generated at once
-        self._tasks = []
+        self._worker = None
+        self._warm = None
+        self._current = None              # the clip that is playing right now
         self._pending = 0
         self._idle = asyncio.Event()
         self._idle.set()
 
     async def start(self):
-        self._tasks = [
-            asyncio.create_task(self._play_worker()),
-            asyncio.create_task(self._warm_up()),
-        ]
+        self._worker = asyncio.create_task(self._play_worker(self._gen, self._play_q))
+        self._warm = asyncio.create_task(self._warm_up())
 
     @property
     def is_speaking(self) -> bool:
@@ -104,6 +105,27 @@ class Speaker:
         # Start generating audio immediately, in parallel with other clips
         self._play_q.put_nowait(asyncio.create_task(self._synth(text, t0)))
 
+    def stop(self):
+        """Silence Stella right now and forget everything still queued."""
+        self._gen += 1  # the old worker is now stale and won't touch our state
+        sound, self._current = self._current, None
+        if sound is not None:
+            try:
+                sound.stop()
+            except Exception:
+                pass
+        if self._worker is not None:
+            self._worker.cancel()
+        while True:
+            try:
+                self._play_q.get_nowait().cancel()
+            except asyncio.QueueEmpty:
+                break
+        self._play_q = asyncio.Queue()
+        self._pending = 0
+        self._idle.set()
+        self._worker = asyncio.create_task(self._play_worker(self._gen, self._play_q))
+
     async def wait_until_done(self, timeout=None):
         try:
             await asyncio.wait_for(self._idle.wait(), timeout)
@@ -111,14 +133,22 @@ class Speaker:
             pass
 
     async def close(self):
-        for t in self._tasks:
+        self._gen += 1
+        sound, self._current = self._current, None
+        if sound is not None:
+            try:
+                sound.stop()
+            except Exception:
+                pass
+        tasks = [t for t in (self._worker, self._warm) if t is not None]
+        while True:
+            try:
+                tasks.append(self._play_q.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+        for t in tasks:
             t.cancel()
-        leftovers = []
-        while not self._play_q.empty():
-            leftovers.append(self._play_q.get_nowait())
-        for t in leftovers:
-            t.cancel()
-        await asyncio.gather(*self._tasks, *leftovers, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     # --- internals ---
@@ -152,23 +182,28 @@ class Speaker:
                 print(f"\n[debug] audio ready in {time.perf_counter() - t0:.2f}s: {text[:30]!r}")
             return path
 
-    async def _play_worker(self):
+    async def _play_worker(self, gen: int, q: asyncio.Queue):
         while True:
-            task = await self._play_q.get()
+            task = await q.get()
             path = None
             try:
                 path = await task
                 sound = playsound(str(path), block=False)
+                if gen == self._gen:
+                    self._current = sound
                 while sound.is_alive():
                     await asyncio.sleep(0.05)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                print(f"\n[Voice error: {e}]")
+                if gen == self._gen:
+                    print(f"\n[Voice error: {e}]")
             finally:
+                if gen == self._gen:
+                    self._current = None
+                    self._finish()
                 if path:
                     try:
                         path.unlink()
                     except OSError:
                         pass
-                self._finish()

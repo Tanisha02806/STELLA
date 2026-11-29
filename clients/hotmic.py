@@ -13,14 +13,19 @@ CALIBRATE_SECONDS = 1.5
 
 
 class HotMic:
-    def __init__(self, loop, out_queue, pause_check=None, device=None):
+    def __init__(self, loop, out_queue, is_speaking=None, on_barge_in=None, device=None):
         self.loop = loop
         self.out_queue = out_queue
-        self.pause_check = pause_check  # returns True while Stella is speaking
+        self.is_speaking = is_speaking    # returns True while Stella is talking
+        self.on_barge_in = on_barge_in    # called when you talk over her
         self.device = device
 
         self.end_silence = float(os.getenv("STELLA_END_SILENCE", "0.8"))
         self.sensitivity = float(os.getenv("STELLA_VAD_SENSITIVITY", "3.0"))
+        self.barge_enabled = os.getenv("STELLA_BARGE_IN", "1") == "1"
+        self.barge_factor = float(os.getenv("STELLA_BARGE_FACTOR", "1.5"))
+        barge_ms = float(os.getenv("STELLA_BARGE_MS", "350"))
+        self.barge_blocks = max(3, int(barge_ms / 1000 * SR / BLOCK))
         self.max_utterance = 20.0
         self.min_voiced_blocks = 8  # about a quarter second of real sound
 
@@ -29,11 +34,11 @@ class HotMic:
         self._calib = []
         self._stream = None
         self._resume_at = 0.0
-        self._preroll = collections.deque(maxlen=15)  # about 0.5 s before you start
+        self._preroll = collections.deque(maxlen=20)  # about 0.6 s before you start
         self._reset()
 
     def _reset(self):
-        self._speaking = False
+        self._capturing = False
         self._frames = []
         self._loud_run = 0
         self._quiet_run = 0
@@ -90,8 +95,9 @@ class HotMic:
             self._calib.append(rms)
             return
 
-        # Deaf while Stella speaks (plus a short tail), so she can't hear herself
-        if self.pause_check and self.pause_check():
+        stella_talking = bool(self.is_speaking and self.is_speaking())
+        if stella_talking and not self.barge_enabled:
+            # Interruption is off: stay deaf while she talks (plus a short tail)
             self._reset()
             self._resume_at = now + 0.6
             return
@@ -100,16 +106,23 @@ class HotMic:
 
         threshold = self.threshold
 
-        if not self._speaking:
-            # Track the background noise level while it's quiet
-            self.noise = 0.98 * self.noise + 0.02 * min(rms, threshold)
+        if not self._capturing:
+            if stella_talking:
+                # Stricter trigger while she talks: louder and longer than normal
+                trigger, need = threshold * self.barge_factor, self.barge_blocks
+            else:
+                trigger, need = threshold, 3
+                # Learn the background noise level while it's quiet
+                self.noise = 0.98 * self.noise + 0.02 * min(rms, threshold)
             self._preroll.append(block)
-            self._loud_run = self._loud_run + 1 if rms > threshold else 0
-            if self._loud_run >= 3:  # about 0.1 s of sound: you started talking
-                self._speaking = True
+            self._loud_run = self._loud_run + 1 if rms > trigger else 0
+            if self._loud_run >= need:
+                self._capturing = True
                 self._frames = list(self._preroll)
                 self._voiced = self._loud_run
                 self._quiet_run = 0
+                if stella_talking and self.on_barge_in:
+                    self.loop.call_soon_threadsafe(self.on_barge_in)
         else:
             self._frames.append(block)
             if rms > threshold * 0.7:
