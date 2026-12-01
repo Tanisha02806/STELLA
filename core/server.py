@@ -19,6 +19,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 import runtime
 import tool_registry
 import tools_basic  # also provides current_context()
+import remember
 from brains import make_brain
 from devices import authenticate
 from personality import SYSTEM_PROMPT
@@ -160,13 +161,17 @@ def log_turn(device: str, role: str, text: str) -> None:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
-async def stream_async(snapshot):
+async def stream_async(snapshot, user_text=""):
     """Run the (blocking) brain in a worker thread and yield its chunks."""
     loop = asyncio.get_running_loop()
     queue = asyncio.Queue()
     done = object()
     # Fresh date and time, plus anything she announced recently
-    extra = " ".join(filter(None, [tools_basic.current_context(), runtime.recent_context()]))
+    extra = " ".join(filter(None, [
+        tools_basic.current_context(), 
+        runtime.recent_context(),
+        remember.context_for(user_text),
+    ]))
 
     def worker():
         try:
@@ -195,7 +200,7 @@ async def handle_message(conn: Connection, text: str) -> None:
         reply = ""
         try:
             async with asyncio.timeout(TURN_TIMEOUT):  # never hang forever
-                async for piece in stream_async(list(history)):
+                async for piece in stream_async(list(history), text):
                     reply += piece
                     await conn.send({"type": "chunk", "text": piece})
         except WebSocketDisconnect:
@@ -223,6 +228,7 @@ async def handle_message(conn: Connection, text: str) -> None:
         history.append({"role": "assistant", "content": reply})
         log_turn(conn.device, "user", text)
         log_turn("stella", "assistant", reply)
+        remember.schedule_extraction(text, reply)
         while len(history) > MAX_HISTORY or (history and history[0]["role"] != "user"):
             history.pop(0)
         await conn.send({"type": "done"})
