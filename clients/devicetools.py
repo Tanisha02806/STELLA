@@ -1,0 +1,207 @@
+"""What this device can do when Stella asks. Windows only."""
+import ctypes
+import difflib
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.parse
+import webbrowser
+from pathlib import Path
+
+AVAILABLE = sys.platform == "win32"
+ROOT = Path(__file__).resolve().parent.parent
+
+if AVAILABLE:
+    _user32 = ctypes.windll.user32
+
+KEYUP = 0x0002
+VK = {  # Windows virtual-key codes for the media keys
+    "mute": 0xAD, "down": 0xAE, "up": 0xAF,
+    "next": 0xB0, "previous": 0xB1, "stop": 0xB2, "play_pause": 0xB3,
+}
+
+# What Stella is allowed to open. Add your own in apps.json (see the notes below).
+DEFAULT_APPS = {
+    "notepad": "notepad.exe",
+    "calculator": "calc.exe",
+    "paint": "mspaint.exe",
+    "file explorer": "explorer.exe",
+    "explorer": "explorer.exe",
+    "settings": "ms-settings:",
+    "task manager": "taskmgr.exe",
+    "snipping tool": "snippingtool.exe",
+    "edge": "msedge",
+    "microsoft edge": "msedge",
+    "chrome": "chrome",
+    "google chrome": "chrome",
+    "word": "winword",
+    "excel": "excel",
+    "powerpoint": "powerpnt",
+    "spotify": "spotify:",
+}
+
+
+class ActionError(Exception):
+    """A problem worth telling the user about in plain words."""
+
+
+def _int(value, low, high, default=None):
+    try:
+        number = int(round(float(value)))
+    except (TypeError, ValueError):
+        if default is None:
+            raise ActionError("That needs to be a number.")
+        number = default
+    return max(low, min(high, number))
+
+
+def _press(key: str, times: int = 1) -> None:
+    for _ in range(times):
+        _user32.keybd_event(VK[key], 0, 0, 0)
+        _user32.keybd_event(VK[key], 0, KEYUP, 0)
+        time.sleep(0.012)
+
+
+# ---------- volume and media ----------
+def set_volume(args):
+    percent = _int(args.get("percent"), 0, 100)
+    _press("down", 52)  # each press is about 2 percent, so this certainly reaches zero
+    _press("up", round(percent / 2))
+    return {"volume_percent_approx": percent}
+
+
+def change_volume(args):
+    direction = str(args.get("direction", "")).lower()
+    if direction not in ("up", "down"):
+        raise ActionError("The direction has to be up or down.")
+    amount = _int(args.get("amount", 10), 2, 100, default=10)
+    _press(direction, max(1, round(amount / 2)))
+    return {"changed": direction, "by_percent_approx": amount}
+
+
+def media_control(args):
+    action = str(args.get("action", "")).lower()
+    if action not in ("play_pause", "next", "previous", "stop"):
+        raise ActionError("I can play or pause, skip to the next or previous track, or stop.")
+    _press(action)
+    return {"done": action}
+
+
+# ---------- apps and websites ----------
+def _norm(name) -> str:
+    name = " ".join(str(name or "").lower().split())
+    for prefix in ("the ", "my "):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    for suffix in (" app", " application", " program"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+    return name
+
+
+def _apps() -> dict:
+    apps = dict(DEFAULT_APPS)
+    path = ROOT / "apps.json"
+    if path.exists():
+        try:
+            for name, target in json.loads(path.read_text(encoding="utf-8")).items():
+                apps[_norm(name)] = str(target)
+        except Exception:
+            pass  # a broken apps.json must never break Stella
+    return apps
+
+
+def open_app(args):
+    wanted = _norm(args.get("name"))
+    if not wanted:
+        raise ActionError("Which app should I open?")
+    apps = _apps()
+    key = wanted if wanted in apps else None
+    if key is None:
+        close = difflib.get_close_matches(wanted, list(apps), n=1, cutoff=0.75)
+        key = close[0] if close else None
+    if key is None:
+        raise ActionError(
+            f"'{wanted}' isn't on my list of apps. I can open: {', '.join(sorted(apps))}."
+        )
+    try:
+        os.startfile(apps[key])
+    except OSError:
+        raise ActionError(f"I couldn't open {key}. It may not be installed.")
+    return {"opened": key}
+
+
+def open_website(args):
+    url = str(args.get("url", "")).strip()
+    if not url:
+        raise ActionError("Which website?")
+    if "://" not in url:
+        url = "https://" + url
+    parts = urllib.parse.urlparse(url)
+    if parts.scheme not in ("http", "https") or "." not in parts.netloc or " " in url:
+        raise ActionError("That doesn't look like a normal web address.")
+    webbrowser.open(url)
+    return {"opened": parts.netloc}
+
+
+# ---------- power ----------
+def lock_screen(args):
+    if not _user32.LockWorkStation():
+        raise ActionError("Windows wouldn't lock the screen.")
+    return {"locked": True}
+
+
+def power(args):
+    action = str(args.get("action", "")).lower()
+    flags = {"shutdown": "/s", "restart": "/r"}
+    if action not in flags:
+        raise ActionError("I can shut down or restart.")
+    subprocess.run(
+        ["shutdown", flags[action], "/t", "15", "/c", f"Stella: {action} in 15 seconds"],
+        check=True,
+        capture_output=True,
+    )
+    return {"started": action, "seconds_until_it_happens": 15, "can_be_cancelled": True}
+
+
+def cancel_power(args):
+    done = subprocess.run(["shutdown", "/a"], capture_output=True, text=True)
+    if done.returncode != 0:
+        raise ActionError("There is no shutdown in progress to cancel.")
+    return {"cancelled": True}
+
+
+ACTIONS = {
+    "set_volume": set_volume,
+    "change_volume": change_volume,
+    "media_control": media_control,
+    "open_app": open_app,
+    "open_website": open_website,
+    "lock_screen": lock_screen,
+    "power": power,
+    "cancel_power": cancel_power,
+}
+
+
+def confirmation(action: str, args: dict):
+    """Return a question to ask the user out loud first, or None if no confirmation is needed."""
+    if action == "power":
+        verb = {"shutdown": "shut down", "restart": "restart"}.get(str(args.get("action", "")).lower())
+        if verb:
+            return f"Do you want me to {verb} the PC in fifteen seconds? Say yes to confirm."
+    return None
+
+
+def execute(action: str, args: dict) -> dict:
+    """Run an action. Always returns a dict, with an 'error' entry when something went wrong."""
+    fn = ACTIONS.get(action)
+    if fn is None:
+        return {"error": f"This device doesn't know how to do '{action}'."}
+    try:
+        return fn(args or {})
+    except ActionError as e:
+        return {"error": str(e)}
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"}

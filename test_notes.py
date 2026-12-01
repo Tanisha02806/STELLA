@@ -53,4 +53,4 @@ check("an unknown list name still finds the item",
 check("remove an item", t.remove_todo("bread", "shopping").get("removed") == "bread")
 check("clear completed items", t.clear_completed_todos().get("removed_count") == 3)
 check("delete a note", bool(t.delete_note("router").get("deleted")))
-check("no notes left", t.search_notes()["count"] == 0)
+check("no notes left", t.search_notes()["count"] == 0)g

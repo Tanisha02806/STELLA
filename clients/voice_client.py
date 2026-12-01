@@ -1,3 +1,5 @@
+import netfix  # noqa: F401
+
 import asyncio
 import json
 import os
@@ -9,6 +11,11 @@ from dotenv import load_dotenv
 
 from speech import SentenceSplitter, Speaker
 
+try:
+    import devicetools
+except Exception:  # not Windows, or a broken file: Stella still works without it
+    devicetools = None
+
 load_dotenv()  # a variable already set in the shell wins over .env
 
 URL = os.getenv("STELLA_URL", "ws://127.0.0.1:8000/ws")
@@ -16,6 +23,7 @@ TOKEN = os.getenv("STELLA_TOKEN")
 DEBUG = os.getenv("STELLA_DEBUG") == "1"
 WINDOW = float(os.getenv("STELLA_WINDOW", "8"))  # seconds you can reply without the wake phrase
 SHOW_IGNORED = os.getenv("STELLA_SHOW_IGNORED", "1") == "1"
+CONFIRM_SECONDS = float(os.getenv("STELLA_CONFIRM_SECONDS", "12"))
 
 # "Hey Stella", "Hi Stella", "Stella", plus some spellings Whisper might produce
 WAKE = re.compile(
@@ -41,6 +49,20 @@ NOISE = re.compile(
 )
 # A stray filler word in the reply window is not a command
 FILLER_ONLY = re.compile(r"^\W*(?:um+|uh+|hm+|mm+|ah+|oh+|huh|okay|ok)\W*$", re.IGNORECASE)
+
+# Answers to a spoken "are you sure?". Only a clear yes counts, everything else cancels.
+YES = re.compile(
+    r"\b(?:yes|yeah|yep|yup|sure|confirm(?:ed)?|do it|go ahead|affirmative|proceed|please do)\b",
+    re.IGNORECASE,
+)
+NO = re.compile(
+    r"\b(?:no|nope|nah|cancel|don'?t|do not|stop|never ?mind|negative|wait|abort)\b",
+    re.IGNORECASE,
+)
+
+
+def is_yes(text: str) -> bool:
+    return bool(YES.search(text)) and not NO.search(text)
 
 
 def split_wake(text: str):
@@ -73,15 +95,56 @@ def announce(speaker, state, text: str):
     task.add_done_callback(state["tasks"].discard)
 
 
+async def confirm(prompt: str, speaker, state) -> bool:
+    """Ask the user out loud and wait for a spoken yes. Anything else counts as no."""
+    if state["confirm"] is not None:  # one question at a time
+        return False
+    future = asyncio.get_running_loop().create_future()
+    state["confirm"] = future
+    print(f"\n[confirm] {prompt}")
+    speaker.say(prompt)
+    try:
+        return await asyncio.wait_for(future, CONFIRM_SECONDS + 4)
+    except asyncio.TimeoutError:
+        print("[no answer, so I'm not doing it]")
+        return False
+    finally:
+        state["confirm"] = None
+
+
+async def handle_device_request(ws, msg, speaker, state):
+    """The server asked this device to do something (volume, open an app, ...)."""
+    request_id = msg.get("id")
+    action = str(msg.get("action", ""))
+    args = msg.get("args") if isinstance(msg.get("args"), dict) else {}
+    try:
+        if devicetools is None:
+            result = {"error": "This device can't be controlled yet."}
+        else:
+            prompt = devicetools.confirmation(action, args)
+            if prompt and not await confirm(prompt, speaker, state):
+                result = {"error": "The user did not confirm, so nothing was done."}
+            else:
+                print(f"[doing: {action} {args}]")
+                result = await asyncio.to_thread(devicetools.execute, action, args)
+    except Exception as e:
+        result = {"error": f"{type(e).__name__}: {e}"}
+    try:
+        await ws.send(json.dumps({"type": "device_result", "id": request_id, "result": result}))
+    except websockets.ConnectionClosed:
+        pass
+
+
 async def reader(ws, replies, utterances, speaker, state):
-    """Read everything the server sends: replies go to ask(), announcements are spoken."""
+    """Read everything the server sends: replies, announcements and device requests."""
     try:
         async for raw in ws:
             try:
                 msg = json.loads(raw)
             except ValueError:
                 continue
-            if msg.get("type") == "notify":
+            kind = msg.get("type")
+            if kind == "notify":
                 note = str(msg.get("text", "")).strip()
                 if not note:
                     continue
@@ -89,13 +152,51 @@ async def reader(ws, replies, utterances, speaker, state):
                     state["held"].append(note)  # don't talk over her own answer
                 else:
                     announce(speaker, state, note)
+            elif kind == "device_request":
+                task = asyncio.create_task(handle_device_request(ws, msg, speaker, state))
+                state["tasks"].add(task)
+                task.add_done_callback(state["tasks"].discard)
             else:
                 replies.put_nowait(msg)
     except websockets.ConnectionClosed:
         pass
     finally:
         replies.put_nowait({"type": "closed"})
-        utterances.put_nowait(None)  # wakes the main loop if it is idle
+        utterances.put_nowait(None)  # wakes the listener if it is idle
+
+
+async def router(utterances, commands, listener, state, interrupted):
+    """Turn everything you say into text. Answers to a question go to it, the rest to the main loop."""
+    while True:
+        audio = await utterances.get()
+        if audio is None:
+            commands.put_nowait(None)
+            return
+        barged = interrupted.is_set()  # this speech is you interrupting her
+
+        t0 = time.perf_counter()
+        text = (await asyncio.to_thread(listener.transcribe, audio)).strip()
+        if DEBUG:
+            print(
+                f"[debug] {len(audio) / 16000:.1f}s utterance transcribed "
+                f"in {time.perf_counter() - t0:.2f}s"
+            )
+
+        if not text or NOISE.match(text):  # Whisper's way of saying "that was just noise"
+            if DEBUG and text:
+                print(f"[debug] ignored noise: {text!r}")
+            if not state["replying"]:
+                interrupted.clear()
+            continue
+
+        pending = state["confirm"]
+        if pending is not None and not pending.done():
+            print(f"You: {text}")
+            pending.set_result(is_yes(text))
+            interrupted.clear()
+            continue
+
+        commands.put_nowait((text, barged))
 
 
 async def ask(ws, speaker, text: str, interrupted: asyncio.Event, replies, state):
@@ -149,6 +250,7 @@ async def main():
     listener = Listener()
     mic = None
     reader_task = None
+    router_task = None
     interrupted = asyncio.Event()
 
     def on_barge_in():
@@ -158,22 +260,32 @@ async def main():
             speaker.stop()
             print("\n[interrupted]")
 
+    capabilities = ["device_actions"] if devicetools is not None and devicetools.AVAILABLE else []
+
     try:
         print(f"Loading speech model '{listener.model_name}'...")
         await asyncio.to_thread(listener.load)
 
         async with websockets.connect(URL) as ws:
-            await ws.send(json.dumps({"type": "auth", "token": TOKEN}))
+            await ws.send(json.dumps({"type": "auth", "token": TOKEN, "capabilities": capabilities}))
             answer = json.loads(await ws.recv())
             if answer.get("type") != "ready":
                 print("Could not connect:", answer.get("message"))
                 return
             print(f"Connected as '{answer['device']}'.")
 
-            utterances = asyncio.Queue()
+            utterances = asyncio.Queue()  # raw speech from the microphone
+            commands = asyncio.Queue()    # transcribed speech, for the main loop
             replies = asyncio.Queue()
-            state = {"awake_until": 0.0, "replying": False, "held": [], "tasks": set()}
+            state = {
+                "awake_until": 0.0,
+                "replying": False,
+                "held": [],
+                "tasks": set(),
+                "confirm": None,
+            }
             reader_task = asyncio.create_task(reader(ws, replies, utterances, speaker, state))
+            router_task = asyncio.create_task(router(utterances, commands, listener, state, interrupted))
 
             mic = HotMic(
                 asyncio.get_running_loop(),
@@ -189,26 +301,12 @@ async def main():
                 print("\nReady. Say 'Hey Stella' and your question. Ctrl+C to quit.\n")
 
             while True:
-                audio = await utterances.get()
-                if audio is None:
+                item = await commands.get()
+                if item is None:
                     print("[Connection to Stella was lost]")
                     break
-                barged = interrupted.is_set()  # this speech is you interrupting her
+                text, barged = item
                 interrupted.clear()
-
-                t0 = time.perf_counter()
-                text = (await asyncio.to_thread(listener.transcribe, audio)).strip()
-                if DEBUG:
-                    print(
-                        f"[debug] {len(audio) / 16000:.1f}s utterance transcribed "
-                        f"in {time.perf_counter() - t0:.2f}s"
-                    )
-                if not text:
-                    continue
-                if NOISE.match(text):  # Whisper's way of saying "that was just noise"
-                    if DEBUG:
-                        print(f"[debug] ignored noise: {text!r}")
-                    continue
 
                 woke, command = split_wake(text)
                 in_window = barged or time.monotonic() < state["awake_until"]
@@ -246,8 +344,9 @@ async def main():
     except RuntimeError as e:
         print(f"[{e}]")
     finally:
-        if reader_task:
-            reader_task.cancel()
+        for task in (reader_task, router_task):
+            if task:
+                task.cancel()
         if mic:
             mic.stop()
         await speaker.wait_until_done(timeout=10)

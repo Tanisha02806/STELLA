@@ -16,10 +16,18 @@ class Listener:
         self._model = None
 
     def load(self):
-        """Load the speech model (the first run downloads it)."""
-        if self._model is None:
-            from faster_whisper import WhisperModel
+        """Load the speech model from disk. Only downloads it if it isn't on this PC yet."""
+        if self._model is not None:
+            return
+        from faster_whisper import WhisperModel
 
+        try:
+            # No network check: after the first download the model lives on disk
+            self._model = WhisperModel(
+                self.model_name, device="cpu", compute_type="int8", local_files_only=True
+            )
+        except Exception:
+            # Not downloaded yet: this is the one time the internet is needed
             self._model = WhisperModel(self.model_name, device="cpu", compute_type="int8")
 
     def _open_stream(self, samplerate, callback):

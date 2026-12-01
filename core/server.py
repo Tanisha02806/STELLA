@@ -1,5 +1,8 @@
+import netfix  # noqa: F401
+
 import asyncio
 import importlib
+import itertools
 import json
 import logging
 import os
@@ -30,6 +33,8 @@ log = logging.getLogger("stella")
 MAX_HISTORY = 40          # messages kept in the live conversation
 MAX_MESSAGE_CHARS = 4000  # reject absurdly long messages
 AUTH_TIMEOUT = 10         # seconds to send a token after connecting
+TURN_TIMEOUT = 90         # a whole reply must finish within this many seconds
+DEVICE_TIMEOUT = 25       # seconds a device has to carry out an action
 LOG_FILE = Path(__file__).resolve().parent.parent / "memory" / "conversations.jsonl"
 
 # Load every core/tools_*.py file, so adding a tool never means editing the server
@@ -44,9 +49,12 @@ for _file in sorted(Path(__file__).resolve().parent.glob("tools_*.py")):
 class Connection:
     """One connected device. Sends are serialized so messages never interleave."""
 
-    def __init__(self, ws: WebSocket, device: str):
+    def __init__(self, ws: WebSocket, device: str, capabilities=()):
         self.ws = ws
         self.device = device
+        self.capabilities = set(capabilities)  # e.g. {"device_actions"}
+        self.pending = {}                      # request id -> Future awaiting the device's answer
+        self.tasks = set()                     # replies currently being built for this device
         self._lock = asyncio.Lock()
 
     async def send(self, obj: dict) -> None:
@@ -55,6 +63,7 @@ class Connection:
 
 
 connections = []  # currently connected devices
+_request_ids = itertools.count(1)
 
 
 async def notify(text: str, prefer_device: str = None) -> bool:
@@ -74,8 +83,50 @@ async def notify(text: str, prefer_device: str = None) -> bool:
     return bool(delivered)
 
 
+async def request_device(device: str, action: str, args: dict) -> dict:
+    """Ask a device to do something and wait for its answer."""
+    conn = next((c for c in connections if c.device == device), None)
+    if conn is None:
+        return {"error": "That device is no longer connected."}
+    if "device_actions" not in conn.capabilities:
+        return {"error": "This device can't control itself yet, so I can't do that from here."}
+
+    request_id = next(_request_ids)
+    future = asyncio.get_running_loop().create_future()
+    conn.pending[request_id] = future
+    try:
+        await conn.send({"type": "device_request", "id": request_id, "action": action, "args": args})
+        return await asyncio.wait_for(future, DEVICE_TIMEOUT)
+    except asyncio.TimeoutError:
+        return {"error": "The device didn't answer in time."}
+    except Exception as e:
+        return {"error": f"Couldn't reach the device: {e}"}
+    finally:
+        conn.pending.pop(request_id, None)
+
+
+def device_call_sync(action: str, args: dict) -> dict:
+    """Called from a tool (running in a worker thread) to use the requesting device."""
+    loop = runtime.loop
+    if loop is None:
+        return {"error": "Device control isn't ready yet."}
+    log.info("Asking %s to %s %s", runtime.current_device, action, args)
+    future = asyncio.run_coroutine_threadsafe(
+        request_device(runtime.current_device, action, args), loop
+    )
+    try:
+        result = future.result(timeout=DEVICE_TIMEOUT + 5)
+    except Exception as e:
+        future.cancel()
+        return {"error": f"The device did not respond ({type(e).__name__})."}
+    log.info("Device answered: %s", str(result)[:200])
+    return result
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    runtime.loop = asyncio.get_running_loop()
+    runtime._device_call = device_call_sync
     # Tool files can offer a background service by defining run_background(notify)
     tasks = [
         asyncio.create_task(module.run_background(notify))
@@ -143,12 +194,21 @@ async def handle_message(conn: Connection, text: str) -> None:
         history.append({"role": "user", "content": text})
         reply = ""
         try:
-            async for piece in stream_async(list(history)):
-                reply += piece
-                await conn.send({"type": "chunk", "text": piece})
+            async with asyncio.timeout(TURN_TIMEOUT):  # never hang forever
+                async for piece in stream_async(list(history)):
+                    reply += piece
+                    await conn.send({"type": "chunk", "text": piece})
         except WebSocketDisconnect:
             history.pop()  # incomplete turn, discard it
             raise
+        except asyncio.CancelledError:
+            history.pop()
+            raise
+        except TimeoutError:
+            history.pop()
+            log.error("Reply timed out after %ss", TURN_TIMEOUT)
+            await conn.send({"type": "error", "message": "That took too long. Please try again."})
+            return
         except Exception as e:
             history.pop()
             log.exception("Brain error")
@@ -168,6 +228,16 @@ async def handle_message(conn: Connection, text: str) -> None:
         await conn.send({"type": "done"})
 
 
+async def run_turn(conn: Connection, text: str) -> None:
+    """One reply, run as its own task so the connection keeps being read meanwhile."""
+    try:
+        await handle_message(conn, text)
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        log.exception("Turn failed")
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok"}
@@ -178,7 +248,7 @@ async def ws_endpoint(ws: WebSocket):
     await ws.accept()
     conn = None
     try:
-        # First message must be {"type": "auth", "token": "..."}
+        # First message must be {"type": "auth", "token": "...", "capabilities": [...]}
         first = await asyncio.wait_for(ws.receive_json(), timeout=AUTH_TIMEOUT)
         token = first.get("token") if isinstance(first, dict) else None
         device = authenticate(token) if isinstance(token, str) else None
@@ -188,16 +258,21 @@ async def ws_endpoint(ws: WebSocket):
             await ws.close(code=1008)
             return
 
-        conn = Connection(ws, device)
+        caps = first.get("capabilities")
+        capabilities = {c for c in caps if isinstance(c, str)} if isinstance(caps, list) else set()
+        conn = Connection(ws, device, capabilities)
         connections.append(conn)
         await conn.send({"type": "ready", "device": device})
-        log.info("Device connected: %s", device)
+        log.info(
+            "Device connected: %s (%s)", device, ", ".join(sorted(capabilities)) or "text and voice only"
+        )
 
         while True:
             data = await ws.receive_json()
             if not isinstance(data, dict):
                 continue
-            if data.get("type") == "message":
+            kind = data.get("type")
+            if kind == "message":
                 text = str(data.get("text", "")).strip()
                 if not text:
                     continue
@@ -205,8 +280,18 @@ async def ws_endpoint(ws: WebSocket):
                     await conn.send({"type": "error", "message": "Message too long."})
                     continue
                 log.info("[%s] %s", device, text[:80])
-                await handle_message(conn, text)
-            elif data.get("type") == "ping":
+                task = asyncio.create_task(run_turn(conn, text))
+                conn.tasks.add(task)
+                task.add_done_callback(conn.tasks.discard)
+            elif kind == "device_result":
+                future = conn.pending.get(data.get("id"))
+                if future is not None and not future.done():
+                    result = data.get("result")
+                    future.set_result(
+                        result if isinstance(result, dict)
+                        else {"error": "The device sent back something unreadable."}
+                    )
+            elif kind == "ping":
                 await conn.send({"type": "pong"})
 
     except WebSocketDisconnect:
@@ -218,6 +303,11 @@ async def ws_endpoint(ws: WebSocket):
         await ws.close(code=1003)  # not valid JSON
     finally:
         if conn is not None:
+            for task in list(conn.tasks):
+                task.cancel()
+            for future in list(conn.pending.values()):
+                if not future.done():
+                    future.set_result({"error": "The device disconnected."})
             if conn in connections:
                 connections.remove(conn)
             log.info("Device disconnected: %s", conn.device)
