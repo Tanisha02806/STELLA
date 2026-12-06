@@ -146,6 +146,165 @@ def open_website(args):
     return {"opened": parts.netloc}
 
 
+# ---------- brightness ----------
+def _powershell(script: str) -> str:
+    done = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    if done.returncode != 0:
+        raise ActionError("This screen doesn't allow brightness control. External monitors usually don't.")
+    return done.stdout.strip()
+
+
+def _get_brightness() -> int:
+    out = _powershell(
+        "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness "
+        "| Select-Object -First 1).CurrentBrightness"
+    )
+    try:
+        return int(out.splitlines()[0])
+    except (ValueError, IndexError):
+        raise ActionError("I couldn't read the screen brightness. This screen may not support it.")
+
+
+def _set_brightness(percent: int) -> None:
+    _powershell(
+        "Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods "
+        f"| Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=1; Brightness={percent}}} "
+        "| Out-Null"
+    )
+
+
+def set_brightness(args):
+    percent = _int(args.get("percent"), 5, 100)  # never fully black, so the screen can't be lost
+    _set_brightness(percent)
+    return {"brightness_percent": percent}
+
+
+def change_brightness(args):
+    direction = str(args.get("direction", "")).lower()
+    if direction not in ("up", "down"):
+        raise ActionError("The direction has to be up or down.")
+    amount = _int(args.get("amount", 10), 1, 100, default=10)
+    current = _get_brightness()
+    new = max(5, min(100, current + amount if direction == "up" else current - amount))
+    _set_brightness(new)
+    return {"brightness_percent": new}
+
+
+# ---------- folders ----------
+FOLDER_ALIASES = {
+    "pictures": ["pictures", "images", "image", "photos", "photo", "pics"],
+    "documents": ["documents", "document", "docs"],
+    "downloads": ["downloads", "download"],
+    "desktop": ["desktop"],
+    "music": ["music", "songs"],
+    "videos": ["videos", "video", "movies"],
+}
+
+
+def _folders() -> dict:
+    home = Path.home()
+    found = {}
+    for key in FOLDER_ALIASES:
+        for base in (home, home / "OneDrive"):  # Documents and Pictures are often inside OneDrive
+            if (base / key.capitalize()).is_dir():
+                found[key] = base / key.capitalize()
+                break
+    path = ROOT / "folders.json"  # your own extra folders, same idea as apps.json
+    if path.exists():
+        try:
+            for name, target in json.loads(path.read_text(encoding="utf-8")).items():
+                if Path(target).is_dir():
+                    found[_norm(name)] = Path(target)
+        except Exception:
+            pass  # a broken folders.json must never break Stella
+    return found
+
+
+def open_folder(args):
+    wanted = _norm(args.get("name"))
+    for suffix in (" folder", " directory"):
+        if wanted.endswith(suffix):
+            wanted = wanted[: -len(suffix)]
+    if not wanted:
+        raise ActionError("Which folder should I open?")
+    folders = _folders()
+    key = next((name for name, aliases in FOLDER_ALIASES.items() if wanted in aliases), None)
+    if key is None and wanted in folders:
+        key = wanted
+    if key is None:
+        close = difflib.get_close_matches(wanted, list(folders), n=1, cutoff=0.75)
+        key = close[0] if close else None
+    if key is None or key not in folders:
+        raise ActionError(f"'{wanted}' isn't a folder I can open. I can open: {', '.join(sorted(folders))}.")
+    os.startfile(str(folders[key]))
+    return {"opened": key}
+
+
+# ---------- Chrome profiles (your different Google accounts) ----------
+def _chrome_profiles() -> dict:
+    """Chrome's own list of profiles: folder name -> details such as name and email."""
+    state = Path(os.environ.get("LOCALAPPDATA", "")) / "Google" / "Chrome" / "User Data" / "Local State"
+    try:
+        return json.loads(state.read_text(encoding="utf-8"))["profile"]["info_cache"]
+    except Exception:
+        return {}
+
+
+def _chrome_exe():
+    import shutil
+
+    found = shutil.which("chrome")
+    if found:
+        return found
+    for var in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        base = os.environ.get(var)
+        if base:
+            path = Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe"
+            if path.exists():
+                return str(path)
+    return None
+
+
+def open_chrome_profile(args):
+    wanted = _norm(args.get("name"))
+    for word in ("google", "account", "chrome", "profile", "gmail", "email"):
+        wanted = " ".join(w for w in wanted.split() if w != word)
+    if len(wanted) < 3:
+        raise ActionError("Which account should I open?")
+    profiles = _chrome_profiles()
+    if not profiles:
+        raise ActionError("I couldn't find your Chrome profiles. Is Chrome installed and signed in?")
+    folder = None
+    for directory, info in profiles.items():
+        labels = [str(info.get(k) or "").lower() for k in ("name", "gaia_name", "user_name")]
+        if any(wanted in label for label in labels if label):
+            folder = directory
+            break
+    if folder is None:
+        names = sorted({str(i.get("name") or d) for d, i in profiles.items()})
+        raise ActionError(f"I couldn't match '{wanted}' to a Chrome profile. Your profiles are: {', '.join(names)}.")
+    chrome = _chrome_exe()
+    if not chrome:
+        raise ActionError("I couldn't find Chrome on this PC.")
+    command = [chrome, f"--profile-directory={folder}"]
+    url = str(args.get("url") or "").strip()
+    if url:
+        if "://" not in url:
+            url = "https://" + url
+        parts = urllib.parse.urlparse(url)
+        if parts.scheme not in ("http", "https") or "." not in parts.netloc or " " in url:
+            raise ActionError("That doesn't look like a normal web address.")
+        command.append(url)
+    subprocess.Popen(command)
+    return {"opened_profile": str(profiles[folder].get("name") or folder)}
+
+
 # ---------- power ----------
 def lock_screen(args):
     if not _user32.LockWorkStation():
@@ -182,6 +341,10 @@ ACTIONS = {
     "lock_screen": lock_screen,
     "power": power,
     "cancel_power": cancel_power,
+    "set_brightness": set_brightness,
+    "change_brightness": change_brightness,
+    "open_folder": open_folder,
+    "open_chrome_profile": open_chrome_profile,
 }
 
 

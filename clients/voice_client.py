@@ -30,7 +30,7 @@ WAKE = re.compile(
     r"(?:\b(?:hey|hi|hello|okay|ok|yo)\W+)?\b(?:stell?ah?|estella|stellar|stalla)\b\W*",
     re.IGNORECASE,
 )
-QUIT = re.compile(r"(?:good\s?bye|bye|exit|quit|stop listening)\W*", re.IGNORECASE)
+QUIT = re.compile(r"(?:(?:ok|okay|alright|all right)\W+)?(?:good\s?bye|bye(?:\W+bye)?|exit|quit|stop listening)\W*", re.IGNORECASE)
 STOP = re.compile(
     r"(?:(?:ok|okay)\W+)?(?:stop|quiet|be quiet|shush|enough|that'?s enough|never ?mind|cancel|hold on|wait)"
     r"(?:\W+(?:it|that|please|talking))*\W*",
