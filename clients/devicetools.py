@@ -42,6 +42,8 @@ DEFAULT_APPS = {
     "spotify": "spotify:",
 }
 
+_files = None  # the file tools (devicefiles.py), loaded at the bottom of this file
+
 
 class ActionError(Exception):
     """A problem worth telling the user about in plain words."""
@@ -350,6 +352,10 @@ ACTIONS = {
 
 def confirmation(action: str, args: dict):
     """Return a question to ask the user out loud first, or None if no confirmation is needed."""
+    if _files is not None:
+        asked = _files.confirmation(action, args)
+        if asked:
+            return asked
     if action == "power":
         verb = {"shutdown": "shut down", "restart": "restart"}.get(str(args.get("action", "")).lower())
         if verb:
@@ -368,3 +374,14 @@ def execute(action: str, args: dict) -> dict:
         return {"error": str(e)}
     except Exception as e:
         return {"error": f"{type(e).__name__}: {e}"}
+
+
+# ---------- file tools (clients/devicefiles.py) ----------
+# This must stay at the very end, and not indented, so it runs when the file is loaded.
+try:
+    import devicefiles as _files
+
+    ACTIONS.update(_files.ACTIONS)
+except Exception as _error:  # a broken file feature must never break the rest of Stella
+    _files = None
+    print(f"[file tools unavailable: {_error}]")
