@@ -167,10 +167,11 @@ async def stream_async(snapshot, user_text=""):
     queue = asyncio.Queue()
     done = object()
     # Fresh date and time, plus anything she announced recently
+    memory_text= await asyncio.to_thread(remember.context_for, user_text)
     extra = " ".join(filter(None, [
         tools_basic.current_context(), 
         runtime.recent_context(),
-        remember.context_for(user_text),
+        memory_text,
     ]))
 
     def worker():

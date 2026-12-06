@@ -1,4 +1,4 @@
-"""Long-term memory: short facts about the user, stored in SQLite with full-text search."""
+"""Long-term memory: short facts about the user, stored in SQLite with keyword and meaning-based search."""
 import difflib
 import os
 import re
@@ -67,6 +67,13 @@ def _connect() -> sqlite3.Connection:
     con = sqlite3.connect(path, timeout=10)
     con.row_factory = sqlite3.Row
     con.executescript(SCHEMA)
+    columns = {row["name"] for row in con.execute("PRAGMA table_info(facts)")}
+    if "embedding" not in columns:  # upgrade a database from before embeddings existed
+        try:
+            con.execute("ALTER TABLE facts ADD COLUMN embedding BLOB")
+            con.commit()
+        except sqlite3.OperationalError:
+            pass  # another connection added it first
     return con
 
 
@@ -129,6 +136,48 @@ def search(query: str, limit: int = 5, match_all: bool = False) -> list:
     return [dict(r) for r in rows]
 
 
+# ---------- meaning-based search ----------
+def missing_embeddings(limit: int = 50) -> list:
+    """Live facts that don't have a vector yet."""
+    with closing(_connect()) as con:
+        rows = con.execute(
+            "SELECT id, text FROM facts WHERE embedding IS NULL AND last_seen >= ? LIMIT ?",
+            (_cutoff(), limit),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def save_embeddings(pairs) -> None:
+    """pairs is a list of (fact id, numpy vector)."""
+    data = [(vec.astype("float32").tobytes(), int(fact_id)) for fact_id, vec in pairs]
+    if not data:
+        return
+    with closing(_connect()) as con, con:
+        con.executemany("UPDATE facts SET embedding = ? WHERE id = ?", data)
+
+
+def semantic_search(query_vec, limit: int = 8, min_score: float = 0.0) -> list:
+    """Facts closest in meaning to the query vector, best first. Each result has a 'score' (1.0 = identical)."""
+    import numpy as np
+
+    with closing(_connect()) as con:
+        rows = con.execute(
+            "SELECT id, text, created, embedding FROM facts WHERE last_seen >= ? AND embedding IS NOT NULL",
+            (_cutoff(),),
+        ).fetchall()
+    found = []
+    for row in rows:
+        vec = np.frombuffer(row["embedding"], dtype=np.float32)
+        if vec.shape != query_vec.shape:
+            continue  # made with a different embedding size, ignore
+        score = float(vec @ query_vec)
+        if score >= min_score:
+            found.append({"id": row["id"], "text": row["text"], "created": row["created"], "score": score})
+    found.sort(key=lambda f: f["score"], reverse=True)
+    return found[:limit]
+
+
+# ---------- listing and removing ----------
 def recent(limit: int = 10) -> list:
     with closing(_connect()) as con:
         rows = con.execute(

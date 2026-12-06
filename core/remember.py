@@ -6,13 +6,23 @@ import os
 import re
 from datetime import datetime
 
+import embed
 import memory_store as store
 from personality import USER_NAME
 
 log = logging.getLogger("stella.memory")
 
-INJECT_ALL_UP_TO = 20  # while memory is small, show her all of it, so paraphrases still work
+INJECT_ALL_UP_TO = 20  # while memory is small, show her all of it
 MAX_PENDING = 3        # never let extraction jobs pile up
+
+
+def min_score() -> float:
+    """How close in meaning a fact must be to count as relevant. Raise it if she recalls unrelated things."""
+    try:
+        return float(os.getenv("STELLA_MEMORY_MIN_SCORE", "0.55"))
+    except ValueError:
+        return 0.55
+
 
 # Only messages where the user talks about themselves are worth an extraction call
 _FIRST_PERSON = re.compile(r"\b(?:i|i'm|i've|i'll|i'd|my|mine|me|we|we're|our)\b", re.IGNORECASE)
@@ -60,6 +70,37 @@ def _get_client():
     return _client
 
 
+# ---------- embeddings ----------
+def embed_missing() -> int:
+    """Give every stored fact that has no vector one. Returns how many were done."""
+    total = 0
+    for _ in range(20):
+        rows = store.missing_embeddings(50)
+        if not rows:
+            break
+        vectors = embed.embed([r["text"] for r in rows])
+        store.save_embeddings([(r["id"], v) for r, v in zip(rows, vectors)])
+        total += len(rows)
+    return total
+
+
+def find(query: str, limit: int = 8) -> list:
+    """Facts relevant to a query: close in meaning when Gemini is reachable, plus keyword matches."""
+    results = []
+    try:
+        vector = embed.embed([query], query=True)[0]
+        results = store.semantic_search(vector, limit, min_score())
+    except Exception as e:
+        log.warning("Search by meaning unavailable (%s), using keywords only", type(e).__name__)
+    seen = {f["id"] for f in results}
+    for fact in store.search(query, limit):
+        if fact["id"] not in seen:
+            results.append(fact)
+            seen.add(fact["id"])
+    return results[:limit]
+
+
+# ---------- picking facts out of conversation ----------
 def _parse(raw: str) -> dict:
     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw or "").strip())
     data = json.loads(raw)
@@ -77,7 +118,7 @@ def extract(user_text: str, reply_text: str) -> dict:
     """Ask Gemini which facts to keep. Returns {'facts', 'outdated_ids', 'nearby'}. Stores nothing."""
     from google.genai import types
 
-    nearby = store.search(user_text, 8) or store.recent(5)
+    nearby = find(user_text, 8) or store.recent(5)
     existing = "\n".join(f"{f['id']}: {f['text']}" for f in nearby) or "(nothing yet)"
     prompt = (
         PROMPT.replace("{USER}", USER_NAME)
@@ -111,6 +152,10 @@ def process(user_text: str, reply_text: str) -> None:
             log.info("Memory: + %s", fact)
         elif outcome == "refreshed":
             log.info("Memory: already knew %s", fact)
+    try:
+        embed_missing()
+    except Exception as e:  # the fact is saved anyway, and gets its vector on the next try
+        log.warning("Could not embed new facts yet: %s", type(e).__name__)
 
 
 async def _run(user_text: str, reply_text: str) -> None:
@@ -134,15 +179,17 @@ def schedule_extraction(user_text: str, reply_text: str) -> None:
     task.add_done_callback(_tasks.discard)
 
 
+# ---------- bringing facts back ----------
 def context_for(user_text: str) -> str:
-    """The memory lines to add to the prompt for this message."""
+    """The memory lines to add to the prompt for this message. Blocking, so call it from a thread."""
     try:
-        if store.live_count() == 0:
+        total = store.live_count()
+        if total == 0:
             return ""
-        if store.live_count() <= INJECT_ALL_UP_TO:
+        if total <= INJECT_ALL_UP_TO:
             facts = store.recent(INJECT_ALL_UP_TO)
         else:
-            facts = store.search(user_text, 8)
+            facts = find(user_text, 8)
             seen = {f["id"] for f in facts}
             facts += [f for f in store.recent(5) if f["id"] not in seen]
     except Exception:
