@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<meta name="theme-color" content="#12101c">
+<title>Stella</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body { background: #12101c; color: #eeeaf8; font: 16px/1.45 system-ui, sans-serif;
+         display: flex; flex-direction: column; height: 100dvh; }
+  header { display: flex; justify-content: space-between; align-items: center;
+           padding: 12px 16px; border-bottom: 1px solid #2a2640; }
+  #status { font-size: 13px; color: #9d97b8; }
+  #log { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+  .msg { max-width: 85%; padding: 10px 14px; border-radius: 16px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .me { align-self: flex-end; background: #6d4aff; }
+  .stella { align-self: flex-start; background: #221e35; }
+  .info { align-self: center; font-size: 13px; color: #ffb4a8; text-align: center; }
+  form { display: flex; gap: 8px; padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); }
+  input { flex: 1; min-width: 0; background: #221e35; color: inherit; border: 0;
+          border-radius: 22px; padding: 12px 16px; font: inherit; }
+  button { background: #6d4aff; color: #fff; border: 0; border-radius: 22px; padding: 0 20px; font: inherit; }
+  button:disabled { opacity: .4; }
+  #mic.on { background: #e0455e; }
+  #chat button { padding: 0 14px; }
+  [hidden] { display: none !important; }
+  #setup { padding: 24px 16px; }
+  #setup form { padding: 0; }
+</style>
+</head>
+<body>
+<header><strong>Stella</strong><span id="status">Starting…</span></header>
+
+<section id="setup" hidden>
+  <p>Paste this phone's token. You only need to do this once.</p>
+  <form id="tokenForm">
+    <input id="token" type="password" placeholder="Phone token" autocomplete="off">
+    <button>Connect</button>
+  </form>
+</section>
+
+<div id="log"></div>
+<form id="chat">
+  <input id="text" placeholder="Message Stella" autocomplete="off" maxlength="4000">
+  <button id="mic" type="button" aria-label="Talk" disabled>🎤</button>
+  <button id="send" disabled>Send</button>
+</form>
+
+<script>
+const $ = id => document.getElementById(id);
+const KEY = "stella_token";
+let ws = null, ready = false, busy = false, reply = null, retry = null;
+
+const load = () => { try { return localStorage.getItem(KEY); } catch { return null; } };
+const save = v => { try { v ? localStorage.setItem(KEY, v) : localStorage.removeItem(KEY); } catch {} };
+let token = load();
+
+function bubble(kind, text) {
+  const div = document.createElement("div");
+  div.className = "msg " + kind;
+  div.textContent = text;
+  $("log").appendChild(div);
+  $("log").scrollTop = $("log").scrollHeight;
+  return div;
+}
+
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null, speakReply = false;
+
+function hush() { if (window.speechSynthesis) speechSynthesis.cancel(); }
+
+function speak(text) {
+  if (!window.speechSynthesis) return;
+  const clean = text.replace(/https?:\/\/\S+/g, "").replace(/[*_#`]/g, "");
+  // one utterance per sentence, because very long ones can cut off
+  for (const part of clean.match(/[^.!?\n]+[.!?]*/g) || []) {
+    if (!part.trim()) continue;
+    const u = new SpeechSynthesisUtterance(part.trim());
+    u.lang = "en-IN";
+    speechSynthesis.speak(u);
+  }
+}
+
+function send(text, spoken) {
+  if (!text || !ready || busy) return false;
+  hush();
+  speakReply = spoken;
+  ws.send(JSON.stringify({ type: "message", text }));
+  bubble("me", text);
+  $("text").value = "";
+  busy = true; update();
+  return true;
+}
+
+$("mic").onclick = () => {
+  if (rec) { rec.stop(); return; }
+  hush();
+  if (!Recognition) { bubble("info", "This browser can't do voice input. Use Chrome."); return; }
+  const r = rec = new Recognition();
+  r.lang = "en-IN";
+  r.interimResults = true;
+  let heard = "";
+  r.onresult = e => {
+    heard = Array.from(e.results, x => x[0].transcript).join("");
+    $("text").value = heard;
+  };
+  r.onerror = e => {
+    if (e.error !== "aborted") bubble("info", "Mic error: " + e.error);
+  };
+  r.onend = () => {
+    rec = null; $("mic").classList.remove("on");
+    send(heard.trim(), true);   // if it can't send now, the text stays in the box
+  };
+  $("mic").classList.add("on");
+  r.start();
+};
+
+function update(status) {
+  if (status) $("status").textContent = status;
+  $("send").disabled = $("mic").disabled = !ready || busy;
+}
+
+function showSetup(show) {
+  $("setup").hidden = !show;
+  $("chat").hidden = show;
+}
+
+function connect() {
+  clearTimeout(retry);
+  if (!token) { showSetup(true); update("Not set up"); return; }
+  if (ws && ws.readyState <= 1) return;   // already connecting or open
+  showSetup(false);
+  update("Connecting…");
+  const sock = ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+
+  sock.onopen = () => sock.send(JSON.stringify({ type: "auth", token, capabilities: [] }));
+
+  sock.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.type === "ready") {
+      ready = true; update("Connected");
+    } else if (m.type === "history") {
+      $("log").textContent = "";   // redraw, so reconnecting never duplicates
+      for (const x of m.messages) bubble(x.role === "user" ? "me" : "stella", x.content);
+    } else if (m.type === "chunk") {
+      if (!reply) reply = bubble("stella", "");
+      reply.textContent += m.text;
+      $("log").scrollTop = $("log").scrollHeight;
+    } else if (m.type === "done") {
+      if (speakReply && reply && !document.hidden) speak(reply.textContent);
+      reply = null; busy = false; update();
+    } else if (m.type === "notify") {
+      bubble("stella", "🔔 " + m.text);
+      speak(m.text);
+      if (navigator.vibrate) navigator.vibrate(200);
+    } else if (m.type === "error") {
+      if (m.message === "Invalid token.") { token = null; save(null); }
+      bubble("info", m.message);
+      reply = null; busy = false; update();
+    }
+  };
+
+  sock.onclose = () => {
+    if (ws !== sock) return;
+    ready = false;
+    if (busy) bubble("info", "Connection lost before the reply finished.");
+    busy = false; reply = null;
+    update("Offline");
+    if (!token) { showSetup(true); return; }
+    retry = setTimeout(connect, 3000);
+  };
+}
+
+$("tokenForm").onsubmit = e => {
+  e.preventDefault();
+  token = $("token").value.trim();
+  $("token").value = "";
+  save(token);
+  connect();
+};
+
+$("chat").onsubmit = e => {
+  e.preventDefault();
+  send($("text").value.trim(), false);
+};
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { hush(); if (rec) rec.abort(); } else connect();
+});
+setInterval(() => { if (ready) ws.send(JSON.stringify({ type: "ping" })); }, 25000);
+connect();
+</script>
+</body>
+</html>

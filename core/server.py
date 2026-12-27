@@ -1,4 +1,5 @@
 import netfix  # noqa: F401
+import re
 
 import asyncio
 import importlib
@@ -15,6 +16,7 @@ from dotenv import load_dotenv
 load_dotenv(override=True)
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.staticfiles import StaticFiles
 
 import runtime
 import tool_registry
@@ -37,6 +39,7 @@ AUTH_TIMEOUT = 10         # seconds to send a token after connecting
 TURN_TIMEOUT = 90         # a whole reply must finish within this many seconds
 DEVICE_TIMEOUT = 25       # seconds a device has to carry out an action
 LOG_FILE = Path(__file__).resolve().parent.parent / "memory" / "conversations.jsonl"
+GOODBYE = re.compile(r"(?:(?:okay|ok)[ ,]+)?(?:good[ -]?bye|bye)[ ,]+stellar?[.!]*", re.IGNORECASE)  # if the user says this, the device should hang up
 
 # Load every core/tools_*.py file, so adding a tool never means editing the server
 TOOL_MODULES = []
@@ -270,6 +273,8 @@ async def ws_endpoint(ws: WebSocket):
         conn = Connection(ws, device, capabilities)
         connections.append(conn)
         await conn.send({"type": "ready", "device": device})
+        if "device_actions" in capabilities:
+            await conn.send({"type": "history", "message": history[-20:]})
         log.info(
             "Device connected: %s (%s)", device, ", ".join(sorted(capabilities)) or "text and voice only"
         )
@@ -285,6 +290,12 @@ async def ws_endpoint(ws: WebSocket):
                     continue
                 if len(text) > MAX_MESSAGE_CHARS:
                     await conn.send({"type": "error", "message": "Message too long."})
+                    continue
+                if GOODBYE.fullmatch(text) and getattr(app.state, "server", None):
+                    log.info("%s asked me to shut down", device)
+                    await conn.send({"type": "chunk", "text": "Goodbye. Shutting down."})
+                    await conn.send({"type": "done"})
+                    app.state.server.should_exit = True
                     continue
                 log.info("[%s] %s", device, text[:80])
                 task = asyncio.create_task(run_turn(conn, text))
@@ -319,10 +330,13 @@ async def ws_endpoint(ws: WebSocket):
                 connections.remove(conn)
             log.info("Device disconnected: %s", conn.device)
 
+# The phone app. Keep this after all the routes, or it would swallow /ws and /health.
+app.mount("/", StaticFiles(directory=Path(__file__).resolve().parent.parent / "web", html=True), name="web")
 
 if __name__ == "__main__":
     import uvicorn
 
     host = os.getenv("STELLA_HOST", "127.0.0.1")  # local only, on purpose
     port = int(os.getenv("STELLA_PORT", "8000"))
-    uvicorn.run(app, host=host, port=port)
+    app.state.server = uvicorn.Server(uvicorn.Config(app, host=host, port=port))
+    app.state.server.run()
