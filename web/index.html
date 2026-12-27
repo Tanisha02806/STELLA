@@ -28,6 +28,9 @@
   #mic.on { background: #e0455e; }
   #chat button { padding: 0 14px; }
   .play { background: #e0455e; color: #fff; text-decoration: none; font-weight: 600; }
+  #player { padding: 8px 16px; display: flex; flex-direction: column; gap: 6px; }
+  #video iframe { width: 100%; aspect-ratio: 16/9; border: 0; border-radius: 12px; }
+  #close { align-self: flex-end; padding: 6px 14px; font-size: 13px; background: #221e35; }
   [hidden] { display: none !important; }
   #setup { padding: 24px 16px; }
   #setup form { padding: 0; }
@@ -43,6 +46,11 @@
     <button>Connect</button>
   </form>
 </section>
+
+<div id="player" hidden>
+  <div id="video"></div>
+  <button id="close" type="button">✕ Stop music</button>
+</div>
 
 <div id="log"></div>
 <form id="chat">
@@ -100,6 +108,7 @@ function send(text, spoken) {
 $("mic").onclick = () => {
   if (rec) { rec.stop(); return; }
   hush();
+  pauseVideo();   // so the mic hears you, not the song
   if (!Recognition) { bubble("info", "This browser can't do voice input. Use Chrome."); return; }
   const r = rec = new Recognition();
   r.lang = "en-IN";
@@ -124,13 +133,36 @@ $("mic").onclick = () => {
 function showLink(m) {
   const url = String((m.args && m.args.url) || "");
   if (m.action !== "open_website" || !/^https?:\/\//i.test(url)) return { error: "The phone can't do that." };
+  const video = url.match(/^https:\/\/www\.youtube\.com\/watch\?v=([\w-]{11})$/);
+  if (video) {
+    playVideo(video[1]);
+    speakReply = false;   // don't talk over the song
+  }
   const a = document.createElement("a");
   a.className = "msg stella play";
   a.href = url; a.target = "_blank"; a.rel = "noopener noreferrer";
-  a.textContent = m.args.title ? "▶ Play: " + m.args.title : "🔗 Open " + new URL(url).hostname;
+  a.textContent = m.args.title ? "Open in YouTube: " + m.args.title : "🔗 Open " + new URL(url).hostname;
   $("log").appendChild(a);
   $("log").scrollTop = $("log").scrollHeight;
-  return { shown_on_phone: true, needs_tap: "The user must tap the button to open it." };
+  return video ? { playing_in_app: true }
+               : { shown_on_phone: true, needs_tap: "The user must tap the button to open it." };
+}
+
+function stopVideo() { $("video").textContent = ""; $("player").hidden = true; }
+$("close").onclick = stopVideo;
+
+function pauseVideo() {
+  const f = document.querySelector("#video iframe");
+  if (f) f.contentWindow.postMessage(JSON.stringify({ event: "command", func: "pauseVideo", args: [] }), "*");
+}
+
+function playVideo(id) {
+  const f = document.createElement("iframe");
+  f.allow = "autoplay; encrypted-media; fullscreen";
+  f.referrerPolicy = "strict-origin-when-cross-origin";   // YouTube refuses players with no referrer
+  f.src = "https://www.youtube.com/embed/" + id + "?autoplay=1&playsinline=1&enablejsapi=1";
+  $("video").replaceChildren(f);
+  $("player").hidden = false;
 }
 
 function update(status) {
