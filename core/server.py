@@ -92,7 +92,8 @@ async def request_device(device: str, action: str, args: dict) -> dict:
     conn = next((c for c in connections if c.device == device), None)
     if conn is None:
         return {"error": "That device is no longer connected."}
-    if "device_actions" not in conn.capabilities:
+    can_open_link = action == "open_website" and "open_links" in conn.capabilities
+    if "device_actions" not in conn.capabilities and not can_open_link:
         return {"error": "This device can't control itself yet, so I can't do that from here."}
 
     request_id = next(_request_ids)

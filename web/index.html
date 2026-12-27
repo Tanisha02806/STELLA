@@ -27,6 +27,7 @@
   button:disabled { opacity: .4; }
   #mic.on { background: #e0455e; }
   #chat button { padding: 0 14px; }
+  .play { background: #e0455e; color: #fff; text-decoration: none; font-weight: 600; }
   [hidden] { display: none !important; }
   #setup { padding: 24px 16px; }
   #setup form { padding: 0; }
@@ -119,6 +120,19 @@ $("mic").onclick = () => {
   r.start();
 };
 
+// A phone browser won't open a page by itself, so offer a button to tap.
+function showLink(m) {
+  const url = String((m.args && m.args.url) || "");
+  if (m.action !== "open_website" || !/^https?:\/\//i.test(url)) return { error: "The phone can't do that." };
+  const a = document.createElement("a");
+  a.className = "msg stella play";
+  a.href = url; a.target = "_blank"; a.rel = "noopener noreferrer";
+  a.textContent = m.args.title ? "▶ Play: " + m.args.title : "🔗 Open " + new URL(url).hostname;
+  $("log").appendChild(a);
+  $("log").scrollTop = $("log").scrollHeight;
+  return { shown_on_phone: true, needs_tap: "The user must tap the button to open it." };
+}
+
 function update(status) {
   if (status) $("status").textContent = status;
   $("send").disabled = $("mic").disabled = !ready || busy;
@@ -137,7 +151,7 @@ function connect() {
   update("Connecting…");
   const sock = ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
 
-  sock.onopen = () => sock.send(JSON.stringify({ type: "auth", token, capabilities: [] }));
+  sock.onopen = () => sock.send(JSON.stringify({ type: "auth", token, capabilities: ["open_links"] }));
 
   sock.onmessage = e => {
     const m = JSON.parse(e.data);
@@ -146,6 +160,8 @@ function connect() {
     } else if (m.type === "history") {
       $("log").textContent = "";   // redraw, so reconnecting never duplicates
       for (const x of m.messages) bubble(x.role === "user" ? "me" : "stella", x.content);
+    } else if (m.type === "device_request") {
+      sock.send(JSON.stringify({ type: "device_result", id: m.id, result: showLink(m) }));
     } else if (m.type === "chunk") {
       if (!reply) reply = bubble("stella", "");
       reply.textContent += m.text;
