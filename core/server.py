@@ -201,6 +201,7 @@ async def stream_async(snapshot, user_text=""):
 async def handle_message(conn: Connection, text: str) -> None:
     async with turn_lock:
         runtime.current_device = conn.device  # tools use this to know who asked
+        tool_registry.new_turn()
         history.append({"role": "user", "content": text})
         reply = ""
         try:
@@ -233,7 +234,8 @@ async def handle_message(conn: Connection, text: str) -> None:
         history.append({"role": "assistant", "content": reply})
         log_turn(conn.device, "user", text)
         log_turn("stella", "assistant", reply)
-        remember.schedule_extraction(text, reply)
+        if not tool_registry.email_read:
+            remember.schedule_extraction(text, reply)
         while len(history) > MAX_HISTORY or (history and history[0]["role"] != "user"):
             history.pop(0)
         await conn.send({"type": "done"})
@@ -340,4 +342,7 @@ if __name__ == "__main__":
     host = os.getenv("STELLA_HOST", "127.0.0.1")  # local only, on purpose
     port = int(os.getenv("STELLA_PORT", "8000"))
     app.state.server = uvicorn.Server(uvicorn.Config(app, host=host, port=port))
-    app.state.server.run()
+    try:
+        app.state.server.run()
+    except KeyboardInterrupt:
+        pass

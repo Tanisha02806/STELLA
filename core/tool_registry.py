@@ -9,7 +9,13 @@ REGISTRY = {}  # name -> {"fn": function, "declaration": dict}
 
 TOOL_TIMEOUT = 30  # seconds before a stuck tool is given up on
 _POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="stella-tool")
+EMAIL_TOOLS = {"list_emails", "read_email"}
+AFTER_EMAIL = EMAIL_TOOLS | {"draft_email"}
+email_read = False  # True after the model has read an email, so it can be warned about drafts
 
+def new_turn():
+    global email_read
+    email_read = False
 
 def tool(description: str, params: dict = None, required: list = None):
     """Decorator that registers a function as a tool Stella can use.
@@ -48,6 +54,12 @@ def run(name: str, args: dict) -> dict:
         log.warning("Model asked for an unknown tool: %s", name)
         return {"error": f"There is no tool called '{name}'."}
 
+    global email_read
+    if email_read and name not in AFTER_EMAIL:
+        return {"error": "Blocked for safety after reading email. Ask the user to request it separately."}
+    if name in EMAIL_TOOLS:
+        email_read = True
+        
     log.info("Calling tool %s(%s)", name, args)
     future = _POOL.submit(entry["fn"], **(args or {}))
     try:
