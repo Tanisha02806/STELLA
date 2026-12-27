@@ -175,6 +175,7 @@ async def stream_async(snapshot, user_text=""):
         tools_basic.current_context(), 
         runtime.recent_context(),
         memory_text,
+        "Device connected to you right now: " + ", ".join(sorted({c.device for c in connections})) + "."
     ]))
 
     def worker():
